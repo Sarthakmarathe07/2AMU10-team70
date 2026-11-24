@@ -121,170 +121,452 @@ def is_board_full(state: GameState) -> bool:
     return SudokuBoard.empty not in state.board.squares
 
 
+
 # ===========================================================================
-# PART 3 - EVALUATION  (placeholder until the evaluation part is done)
+# PART 2 - SEARCH  (fast engine + Principal Variation Search)
 #
-#   evaluate(state, player) -> how good `state` is for `player` (1 or 2).
-#                              Higher = better for `player`.
-# ===========================================================================
-
-def evaluate(state: GameState, player: int) -> float:
-    """Simple version: my points minus the opponent's points."""
-    return state.scores[player - 1] - state.scores[2 - player]
-
-
-# ===========================================================================
-# PART 2 - SEARCH
+#   The search does NOT copy a GameState for every move. It keeps the board as
+#   flat lists and bitmasks and changes it in place (make / unmake), which is
+#   many times faster, so it looks deeper in the same time.
+#   It follows exactly the same rules as Part 1 (checked on 2000+ positions):
+#   same legal moves, same points, same allowed cells.
 #
-#   Minimax with alpha-beta pruning, written in "negamax" form: instead of a
-#   separate MAX and MIN function, every position is scored from the point of
-#   view of the player to move, and we flip the sign when we go one level down
-#   (what is good for me is bad for you).
-#
-#   Iterative deepening: we search depth 1, then 2, then 3, ... and propose
-#   the best move after each one. The framework kills our process when the
-#   time is up, so we never need to check the clock ourselves; the last
-#   proposed move is played.
+#   Search = PVS (a variant of alpha-beta with the same result) with:
+#     - iterative deepening (depth 1, 2, 3, ... until the time runs out)
+#     - aspiration windows (search near last depth's value first)
+#     - a transposition table (remember positions we already searched)
+#     - move ordering: best move from the table, scoring moves, killer moves
+#     - quiescence search (at the end of the depth, keep looking at moves that
+#       complete a region, so we don't stop in the middle of an exchange)
+#     - the pass trick (a hopeless move = skip a turn on purpose)
 # ===========================================================================
 
-WIN = 1_000_000      # bonus for a finished game that we win (always beats any normal score)
-
-# True  = Principal Variation Search (a faster variant of alpha-beta, same result)
-# False = plain alpha-beta
-# Note: PVS uses a window of width 1, so it needs evaluate() to return whole numbers.
-USE_PVS = False
+WIN = 10_000_000   # POINTS comes from Part 1
+USE_LMR = True     # late move reductions (see Searcher.search); False = exact alpha-beta
+INF = 10 ** 12
 
 
-def game_over_value(state: GameState, player: int) -> float:
-    """Score of a finished game for `player`: winning matters more than the margin."""
-    diff = state.scores[player - 1] - state.scores[2 - player]
-    if diff > 0:
-        return WIN + diff
-    if diff < 0:
-        return -WIN + diff
-    return 0
+class Engine:
+    def __init__(self, gs):
+        b = gs.board
+        N = b.N
+        h, w = b.region_height(), b.region_width()
+        self.N = N
+        NN = N * N
+        self.NN = NN
+        self.full = ((1 << (N + 1)) - 1) & ~1          # bits 1..N
+        self.board = list(b.squares)
+        self.rc = [(k // N, k % N, ((k // N) // h) * (N // w) + (k % N) // w) for k in range(NN)]
 
-
-def split_moves(state: GameState, moves: list):
-    """Split the legal moves into (normal, hopeless).
-
-    A move is hopeless if it certainly makes the sudoku unsolvable: after the
-    move, some empty cell in the same row, column or block has no possible
-    value left. The oracle will reject such a move: it becomes taboo, nothing is
-    placed, no points are scored, and the turn goes to the opponent.
-    So a hopeless move is really a way to PASS your turn on purpose.
-    This is NOT solving the sudoku; it only looks at the cells next to the move."""
-    board = state.board
-    N = board.N
-    h, w = board.region_height(), board.region_width()
-    bpr = N // w
-    empty = SudokuBoard.empty
-    sq = board.squares
-
-    rows = [set() for _ in range(N)]
-    cols = [set() for _ in range(N)]
-    blocks = [set() for _ in range(N)]
-    for k, v in enumerate(sq):
-        if v != empty:
-            r, c = divmod(k, N)
-            rows[r].add(v)
-            cols[c].add(v)
-            blocks[(r // h) * bpr + c // w].add(v)
-
-    # For every empty cell that has exactly ONE possible value, remember that value.
-    only_value = {}
-    for k, v in enumerate(sq):
-        if v == empty:
-            r, c = divmod(k, N)
-            used = rows[r] | cols[c] | blocks[(r // h) * bpr + c // w]
-            if len(used) == N - 1:
-                only_value[(r, c)] = next(x for x in range(1, N + 1) if x not in used)
-
-    def hopeless(move):
-        r, c = move.square
-        r0, c0 = (r // h) * h, (c // w) * w
-        peers = [(r, j) for j in range(N)] + [(i, c) for i in range(N)] + \
-                [(i, j) for i in range(r0, r0 + h) for j in range(c0, c0 + w)]
-        return any(p != (r, c) and only_value.get(p) == move.value for p in peers)
-
-    normal, bad = [], []
-    for m in moves:
-        (bad if hopeless(m) else normal).append(m)
-    return normal, bad
-
-
-def taboo_pass(state: GameState, move: Move) -> GameState:
-    """What really happens after a hopeless move: the board stays the same,
-    the move becomes taboo, and the other player is to move."""
-    new = pass_turn(state)
-    new.taboo_moves = state.taboo_moves + [TabooMove(move.square, move.value)]
-    return new
-
-
-def ordered_children(state: GameState, moves: list) -> list:
-    """All the options for the player to move, as (move, resulting state).
-
-    Normal moves are sorted so the ones that score the most points come first
-    (good moves first = alpha-beta can prune much more). Moves that score the
-    same are shuffled, so we don't always pick the top-left cell and number 1.
-
-    If there are hopeless moves, ONE of them is added at the end as the
-    "pass" option (all of them lead to the same position, so one is enough)."""
-    me = state.current_player - 1
-    normal, hopeless = split_moves(state, moves)
-    random.shuffle(normal)
-    children = [(m, apply_move(state, m)) for m in normal]
-    children.sort(key=lambda mc: mc[1].scores[me] - state.scores[me], reverse=True)
-    if hopeless:
-        m = random.choice(hopeless)
-        children.append((m, taboo_pass(state, m)))
-    return children
-
-
-class Search:
-    def __init__(self):
-        self.reached_depth_limit = False   # did this iteration stop anywhere because of the depth?
-
-    def negamax(self, state: GameState, depth: int, alpha: float, beta: float) -> float:
-        """Value of `state` for the player to move, searching `depth` more moves."""
-        player = state.current_player
-
-        if is_board_full(state):
-            return game_over_value(state, player)
-
-        moves = get_legal_moves(state)
-        if not moves:
-            # This player has no move, so they skip their turn (rules).
-            passed = pass_turn(state)
-            if not get_legal_moves(passed):
-                return game_over_value(state, player)   # nobody can move: game over
-            # A skip is not a real move, so it doesn't use up depth.
-            return -self.negamax(passed, depth, -beta, -alpha)
-
-        if depth == 0:
-            self.reached_depth_limit = True
-            return evaluate(state, player)
-
-        best = -float('inf')
-        first = True
-        for move, child in ordered_children(state, moves):
-            if USE_PVS and not first:
-                # PVS: first test with a tiny window whether this move can beat alpha.
-                # Usually it can't, and that test is much cheaper than a full search.
-                value = -self.negamax(child, depth - 1, -alpha - 1, -alpha)
-                if alpha < value < beta:
-                    value = -self.negamax(child, depth - 1, -beta, -value)   # it can: search properly
+        self.row = [0] * N; self.col = [0] * N; self.blk = [0] * N
+        self.rowE = [0] * N; self.colE = [0] * N; self.blkE = [0] * N
+        self.empties = 0
+        for k, v in enumerate(self.board):
+            r, c, bk = self.rc[k]
+            if v:
+                bit = 1 << v
+                self.row[r] |= bit; self.col[c] |= bit; self.blk[bk] |= bit
             else:
-                value = -self.negamax(child, depth - 1, -beta, -alpha)
-            first = False
+                self.rowE[r] += 1; self.colE[c] += 1; self.blkE[bk] += 1
+                self.empties += 1
 
-            if value > best:
-                best = value
-            if best > alpha:
-                alpha = best
-            if alpha >= beta:
-                break          # cut-off: the opponent will never allow this position
+        self.peers = []
+        for k in range(NN):
+            r, c, bk = self.rc[k]
+            self.peers.append([q for q in range(NN) if q != k and
+                               (self.rc[q][0] == r or self.rc[q][1] == c or self.rc[q][2] == bk)])
+        self.nbrs = []
+        for k in range(NN):
+            r, c = divmod(k, N)
+            self.nbrs.append([(r + dr) * N + (c + dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1)
+                              if (dr or dc) and 0 <= r + dr < N and 0 <= c + dc < N])
+
+        self.classic = gs.is_classic_game()
+        self.base = [None, [False] * NN, [False] * NN]
+        self.adj = [None, [0] * NN, [0] * NN]
+        if not self.classic:
+            for p, allowed, occ in ((1, gs.allowed_squares1, gs.occupied_squares1),
+                                    (2, gs.allowed_squares2, gs.occupied_squares2)):
+                for (r, c) in (allowed or []):
+                    self.base[p][r * N + c] = True
+                for (r, c) in (occ or []):
+                    for q in self.nbrs[r * N + c]:
+                        self.adj[p][q] += 1
+
+        self.scores = list(gs.scores)
+        self.player = gs.current_player
+        self.taboo = set((t.square[0] * N + t.square[1], t.value) for t in gs.taboo_moves)
+
+        rnd = random.Random(12345)
+        self.Zv = [[rnd.getrandbits(64) for _ in range(N + 1)] for _ in range(NN)]
+        self.Zo = [None, [rnd.getrandbits(64) for _ in range(NN)], [rnd.getrandbits(64) for _ in range(NN)]]
+        self.Zside = rnd.getrandbits(64)
+        self.Zt = [[rnd.getrandbits(64) for _ in range(N + 1)] for _ in range(NN)]   # taboo moves
+        self.hash = 0
+        for (k, v) in self.taboo:
+            self.hash ^= self.Zt[k][v]
+        for k, v in enumerate(self.board):
+            if v:
+                self.hash ^= self.Zv[k][v]
+        if not self.classic:
+            for p, occ in ((1, gs.occupied_squares1), (2, gs.occupied_squares2)):
+                for (r, c) in (occ or []):
+                    self.hash ^= self.Zo[p][r * N + c]
+        if self.player == 2:
+            self.hash ^= self.Zside
+
+    # ---------------- queries ----------------
+    def cand(self, k):
+        r, c, bk = self.rc[k]
+        return self.full & ~(self.row[r] | self.col[c] | self.blk[bk])
+
+    def allowed(self, p):
+        board = self.board
+        if self.classic:
+            return [k for k in range(self.NN) if board[k] == 0]
+        base, adj = self.base[p], self.adj[p]
+        return [k for k in range(self.NN) if board[k] == 0 and (adj[k] or base[k])]
+
+    def gain(self, k):
+        """Points for filling cell k now (value doesn't matter)."""
+        r, c, bk = self.rc[k]
+        return POINTS[(self.rowE[r] == 1) + (self.colE[c] == 1) + (self.blkE[bk] == 1)]
+
+    def hopeless_marks(self):
+        """Set of (cell, value) moves that certainly make the sudoku unsolvable."""
+        marks = set()
+        board, row, col, blk, rc, full, peers = self.board, self.row, self.col, self.blk, self.rc, self.full, self.peers
+        for k in range(self.NN):
+            if board[k] == 0:
+                r, c, bk = rc[k]
+                m = full & ~(row[r] | col[c] | blk[bk])
+                if m and m & (m - 1) == 0:
+                    v = m.bit_length() - 1
+                    for q in peers[k]:
+                        if board[q] == 0:
+                            marks.add((q, v))
+        return marks
+
+    def values(self, mask, _cache={}):
+        """List of the values in a bitmask (cached)."""
+        vs = _cache.get(mask)
+        if vs is None:
+            vs = _cache[mask] = [v for v in range(1, mask.bit_length()) if mask >> v & 1]
+        return vs
+
+    def moves(self, p, one_value_per_cell=False):
+        """(normal moves, one hopeless move or None) for player p."""
+        marks = self.hopeless_marks()
+        taboo = self.taboo
+        normal, hopeless = [], None
+        row, col, blk, rc, full, values = self.row, self.col, self.blk, self.rc, self.full, self.values
+        for k in self.allowed(p):
+            r, c, bk = rc[k]
+            picked = False
+            for v in values(full & ~(row[r] | col[c] | blk[bk])):
+                if (k, v) in taboo:
+                    continue
+                if (k, v) in marks:
+                    if hopeless is None:
+                        hopeless = (k, v)
+                    continue
+                if one_value_per_cell and picked:
+                    continue
+                normal.append((k, v))
+                picked = True
+        return normal, hopeless
+
+    def has_move(self, p):
+        taboo = self.taboo
+        for k in self.allowed(p):
+            m = self.cand(k)
+            while m:
+                low = m & -m
+                if (k, low.bit_length() - 1) not in taboo:
+                    return True
+                m ^= low
+        return False
+
+    # ---------------- changes ----------------
+    def make(self, k, v):
+        r, c, bk = self.rc[k]
+        bit = 1 << v
+        p = self.player
+        self.board[k] = v
+        self.row[r] |= bit; self.col[c] |= bit; self.blk[bk] |= bit
+        self.rowE[r] -= 1; self.colE[c] -= 1; self.blkE[bk] -= 1
+        self.empties -= 1
+        pts = POINTS[(self.rowE[r] == 0) + (self.colE[c] == 0) + (self.blkE[bk] == 0)]
+        self.scores[p - 1] += pts
+        if not self.classic:
+            a = self.adj[p]
+            for q in self.nbrs[k]:
+                a[q] += 1
+            self.hash ^= self.Zo[p][k]
+        self.hash ^= self.Zv[k][v] ^ self.Zside
+        self.player = 3 - p
+        return pts
+
+    def unmake(self, k, v, pts):
+        p = 3 - self.player
+        self.player = p
+        r, c, bk = self.rc[k]
+        bit = 1 << v
+        self.board[k] = 0
+        self.row[r] &= ~bit; self.col[c] &= ~bit; self.blk[bk] &= ~bit
+        self.rowE[r] += 1; self.colE[c] += 1; self.blkE[bk] += 1
+        self.empties += 1
+        self.scores[p - 1] -= pts
+        if not self.classic:
+            a = self.adj[p]
+            for q in self.nbrs[k]:
+                a[q] -= 1
+            self.hash ^= self.Zo[p][k]
+        self.hash ^= self.Zv[k][v] ^ self.Zside
+
+    def pass_with(self, k, v):
+        self.taboo.add((k, v))
+        self.player = 3 - self.player
+        self.hash ^= self.Zside ^ self.Zt[k][v]
+
+    def unpass_with(self, k, v):
+        self.taboo.discard((k, v))
+        self.player = 3 - self.player
+        self.hash ^= self.Zside ^ self.Zt[k][v]
+
+    def skip(self):
+        self.player = 3 - self.player
+        self.hash ^= self.Zside
+
+    # =======================================================================
+    # PART 3 - EVALUATION
+    #   static_eval(): how good the position is for the player to move.
+    #   Must return a whole number. Points count x100, so small extras
+    #   (like the room-to-play bonus) never outweigh a real point.
+    # =======================================================================
+    def final_value(self):
+        p = self.player
+        d = self.scores[p - 1] - self.scores[2 - p]
+        return (WIN if d > 0 else -WIN if d < 0 else 0) + 100 * d
+
+    def static_eval(self):
+        """Points difference (x100) + small bonus for having more room to play."""
+        p = self.player
+        d = 100 * (self.scores[p - 1] - self.scores[2 - p])
+        if not self.classic:
+            d += 3 * (len(self.allowed(p)) - len(self.allowed(3 - p)))
+        return d
+
+
+class Searcher:
+    """Alpha-beta family search on an Engine with a transposition table."""
+
+    EXACT, LOWER, UPPER = 0, 1, 2
+
+    def __init__(self, eng, one_value_per_cell=False, use_qsearch=True):
+        self.e = eng
+        self.tt = {}
+        self.one = one_value_per_cell
+        self.use_q = use_qsearch
+        self.killers = {}
+        self.history = {}
+
+    def key(self):
+        e = self.e
+        return (e.hash, e.scores[0] - e.scores[1])
+
+    def ordered(self, normal, hopeless, depth, tt_move, shuffle=False):
+        e = self.e
+        hist = self.history
+        kill = self.killers.get(depth, ())
+        def score(m):
+            s = e.gain(m[0]) * 1000
+            if m == tt_move:
+                s += 10 ** 7
+            elif m in kill:
+                s += 500
+            return s + hist.get(m, 0) / 1000.0
+        if shuffle:
+            random.shuffle(normal)
+        normal.sort(key=score, reverse=True)
+        opts = [('m', m) for m in normal]
+        if hopeless is not None:
+            opts.append(('p', hopeless))
+        return opts
+
+    def qsearch(self, alpha, beta, qdepth):
+        """Only look at moves that complete a region, until things are quiet."""
+        e = self.e
+        if e.empties == 0:
+            return e.final_value()
+        stand = e.static_eval()
+        if stand >= beta or qdepth == 0:
+            return stand
+        if stand > alpha:
+            alpha = stand
+        p = e.player
+        best = stand
+        seen = set()
+        for k in e.allowed(p):
+            if k in seen or e.gain(k) == 0:
+                continue
+            m = e.cand(k)
+            while m:
+                low = m & -m
+                v = low.bit_length() - 1
+                m ^= low
+                if (k, v) not in e.taboo:
+                    break
+            else:
+                continue
+            seen.add(k)
+            pts = e.make(k, v)
+            val = -self.qsearch(-beta, -alpha, qdepth - 1)
+            e.unmake(k, v, pts)
+            if val > best:
+                best = val
+                if val > alpha:
+                    alpha = val
+                    if alpha >= beta:
+                        break
         return best
+
+    def search(self, depth, alpha, beta, pvs=True):
+        e = self.e
+        if e.empties == 0:
+            return e.final_value()
+        alpha0 = alpha
+        key = self.key()
+        ent = self.tt.get(key)
+        tt_move = None
+        if ent is not None:
+            d, val, flag, tt_move = ent
+            if d >= depth:
+                if flag == self.EXACT:
+                    return val
+                if flag == self.LOWER and val >= beta:
+                    return val
+                if flag == self.UPPER and val <= alpha:
+                    return val
+
+        p = e.player
+        best, best_move = -INF, None
+        first = True
+        if tt_move is not None and depth > 0 and (tt_move[1], tt_move[2]) not in e.taboo:
+            kind, k, v = tt_move
+            if kind == 'm':
+                pts = e.make(k, v)
+            else:
+                e.pass_with(k, v)
+            val = -self.search(depth - 1, -beta, -alpha, pvs)
+            if kind == 'm':
+                e.unmake(k, v, pts)
+            else:
+                e.unpass_with(k, v)
+            first = False
+            best, best_move = val, tt_move
+            if val > alpha:
+                alpha = val
+                if alpha >= beta:
+                    self.tt[key] = (depth, best, self.LOWER, best_move)
+                    return best
+
+        normal, hopeless = e.moves(p, self.one)
+        if not normal and hopeless is None:
+            if not e.has_move(3 - p):
+                return e.final_value()
+            e.skip()
+            val = -self.search(depth, -beta, -alpha, pvs)
+            e.skip()
+            return val
+
+        if depth <= 0:
+            return self.qsearch(alpha, beta, 6) if self.use_q else e.static_eval()
+
+        skip_move = (tt_move[1], tt_move[2]) if tt_move is not None and not first else None
+        tried_cells = set()
+        n_searched = 0
+        for kind, (k, v) in self.ordered(normal, hopeless, depth, None):
+            if (k, v) == skip_move:
+                tried_cells.add(k)
+                continue
+            # Late move reduction: a quiet move late in the list (or another value
+            # for a cell we already tried) is first searched one or two levels less
+            # deep. Only if it looks better than our best so far, it gets a full search.
+            # Every legal move is still searched.
+            reduce = 0
+            if USE_LMR and depth >= 3 and n_searched >= 3 and kind == 'm' and e.gain(k) == 0:
+                reduce = 2 if k in tried_cells else 1
+            tried_cells.add(k)
+            n_searched += 1
+            if kind == 'm':
+                pts = e.make(k, v)
+            else:
+                e.pass_with(k, v)
+            if pvs and not first:
+                val = -self.search(depth - 1 - reduce, -alpha - 1, -alpha, pvs)
+                if reduce and val > alpha:
+                    val = -self.search(depth - 1, -alpha - 1, -alpha, pvs)
+                if alpha < val < beta:
+                    val = -self.search(depth - 1, -beta, -val, pvs)
+            else:
+                val = -self.search(depth - 1, -beta, -alpha, pvs)
+            if kind == 'm':
+                e.unmake(k, v, pts)
+            else:
+                e.unpass_with(k, v)
+            first = False
+            if val > best:
+                best, best_move = val, (kind, k, v)
+                if val > alpha:
+                    alpha = val
+                    if alpha >= beta:
+                        if kind == 'm':
+                            ks = self.killers.setdefault(depth, [])
+                            if (k, v) not in ks:
+                                ks.insert(0, (k, v)); del ks[2:]
+                            self.history[(k, v)] = self.history.get((k, v), 0) + depth * depth
+                        break
+
+        flag = self.UPPER if best <= alpha0 else self.LOWER if best >= beta else self.EXACT
+        self.tt[key] = (depth, best, flag, best_move)
+        return best
+
+    def root_moves(self):
+        e = self.e
+        normal, hopeless = e.moves(e.player, self.one)
+        return self.ordered(normal, hopeless, 99, None, shuffle=True)
+
+    def search_root(self, depth, alpha, beta, opts, pvs, on_better):
+        """Search all root options. Returns (best value, best option, values)."""
+        e = self.e
+        best, best_opt = -INF, None
+        vals = []
+        for i, (kind, (k, v)) in enumerate(opts):
+            if kind == 'm':
+                pts = e.make(k, v)
+            else:
+                e.pass_with(k, v)
+            if pvs and i > 0:
+                val = -self.search(depth - 1, -alpha - 1, -alpha, pvs)
+                if alpha < val < beta:
+                    val = -self.search(depth - 1, -beta, -val, pvs)
+            else:
+                val = -self.search(depth - 1, -beta, -alpha, pvs)
+            if kind == 'm':
+                e.unmake(k, v, pts)
+            else:
+                e.unpass_with(k, v)
+            vals.append(val)
+            if val > best:
+                best, best_opt = val, (kind, (k, v))
+                if val > alpha:
+                    alpha = val
+                    if on_better:
+                        on_better(best_opt)
+                if alpha >= beta:
+                    break
+        return best, best_opt, vals
 
 
 # ===========================================================================
@@ -300,43 +582,33 @@ class SudokuAI(competitive_sudoku.sudokuai.SudokuAI):
         super().__init__()
 
     def compute_best_move(self, game_state: GameState) -> None:
-        moves = get_legal_moves(game_state)
-        if not moves:
+        # 1) Propose a legal move immediately, so we can never time out.
+        legal = get_legal_moves(game_state)
+        if not legal:
             return
+        self.propose_move(random.choice(legal))
 
-        # 1) Propose something right away, so we never time out without a move.
-        root = ordered_children(game_state, moves)
-        self.propose_move(root[0][0])
+        eng = Engine(game_state)
+        s = Searcher(eng)
+        opts = s.root_moves()
+        if not opts:
+            return
+        N = eng.N
+        propose = lambda opt: self.propose_move(Move(divmod(opt[1][0], N), opt[1][1]))
+        propose(opts[0])
 
-        search = Search()
-        depth = 1
-        while True:
-            search.reached_depth_limit = False
-            alpha, beta = -float('inf'), float('inf')
-            best_move, best_value = None, -float('inf')
-            scores = []
-
-            for move, child in root:
-                if USE_PVS and best_move is not None:
-                    value = -search.negamax(child, depth - 1, -alpha - 1, -alpha)
-                    if value > alpha:
-                        value = -search.negamax(child, depth - 1, -float('inf'), -value)
-                else:
-                    value = -search.negamax(child, depth - 1, -beta, -alpha)
-                scores.append(value)
-
-                if value > best_value:
-                    best_value, best_move = value, move
-                    alpha = value
-                    # The first move searched is last iteration's best, so any move
-                    # that beats it at this depth is really better: propose it now.
-                    self.propose_move(best_move)
-
-            # 2) Next iteration: search the best moves from this depth first.
-            order = sorted(range(len(root)), key=lambda k: scores[k], reverse=True)
-            root = [root[k] for k in order]
-
-            # 3) If no line was cut off by the depth, we searched the whole game: stop.
-            if not search.reached_depth_limit:
-                return
+        # 2) Iterative deepening with aspiration windows.
+        prev, depth = None, 1
+        while depth <= 2 * eng.empties + 2:
+            if prev is None or abs(prev) >= WIN // 2:
+                a, b = -INF, INF
+            else:
+                a, b = prev - 60, prev + 60
+            best, opt, vals = s.search_root(depth, a, b, opts, True, propose)
+            if best <= a or best >= b:          # outside the window: search again, full window
+                best, opt, vals = s.search_root(depth, -INF, INF, opts, True, propose)
+            propose(opt)
+            order = sorted(range(len(vals)), key=lambda i: vals[i], reverse=True)
+            opts = [opts[i] for i in order] + opts[len(vals):]
+            prev = best
             depth += 1
