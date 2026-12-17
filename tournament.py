@@ -220,8 +220,13 @@ def play_one(job, folders, timeout):
     try:
         cmd = [sys.executable, os.path.join(HERE, 'simulate_game.py'), '--first', first, '--second', second,
                '--time', str(t), '--board', board_file, '--playmode', mode, '--warm-up']
+        # UTF-8 everywhere: the game prints the board with special characters (like ╔═╗),
+        # which Windows cannot send through a pipe in its default text encoding.
+        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
         try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=folder).stdout
+            proc = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace',
+                                  timeout=timeout, cwd=folder, env=env)
+            out = proc.stdout
         except subprocess.TimeoutExpired:
             return dict(winner='', end='timeout', seconds=round(time.time() - t0))
     finally:
@@ -235,7 +240,7 @@ def play_one(job, folders, timeout):
     elif 'draw' in out:
         res['winner'] = 0
     else:
-        res.update(winner='', end='crash')
+        res.update(winner='', end='crash', error=(proc.stderr or out or '').strip()[-1500:])
         return res
     res['end'] = 'normal'
     for key, name in (('No move was supplied', 'no move'), ('not a legal move', 'illegal'),
@@ -369,6 +374,7 @@ def main():
         with open(args.out, newline='') as fh:
             rows = [r for r in csv.DictReader(fh)]
         done = defaultdict(int)
+        rows = [r for r in rows if r['winner'] != '']        # crashed / timed-out games are played again
         for r in rows:
             done[(r['first'], r['second'], r['board'], r['mode'], float(r['time_per_move']),
                   int(r['random_start']), int(r['opening']))] += 1
@@ -411,6 +417,7 @@ def main():
     t0 = time.time()
     pool = ThreadPoolExecutor(max_workers=args.workers)
     futs = {}
+    shown_error = False
     try:
         for j in jobs_to_run:
             timeout = board_cells(j['board']) * 1.4 * (j['time'] + 0.5) + 90
@@ -421,6 +428,10 @@ def main():
             row = {'first': j['first'], 'second': j['second'], 'board': j['board'], 'mode': j['mode'],
                    'time_per_move': j['time'], 'random_start': j['start'], 'opening': j['opening']}
             row.update({k: res.get(k, '') for k in CSV_FIELDS if k not in row})
+            if res.get('error') and not shown_error:
+                shown_error = True
+                print(f'\n  A game crashed ({j["first"]} vs {j["second"]}). Error message:\n')
+                print('    ' + res['error'].replace('\n', '\n    ') + '\n', flush=True)
             with open(args.out, 'a', newline='') as fh:
                 csv.DictWriter(fh, fieldnames=CSV_FIELDS).writerow(row)
             rows.append({k: str(v) for k, v in row.items()})
